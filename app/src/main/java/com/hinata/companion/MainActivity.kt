@@ -69,9 +69,10 @@ class MainActivity : Activity() {
     private var projectionManager: MediaProjectionManager? = null
     private var screenPreview: ImageView? = null
     private var screenPreviewContainer: FrameLayout? = null
-    private var latestScreenFrame: String? = null
+    @Volatile private var latestScreenFrame: String? = null
     private var screenShareButton: Button? = null
     private var controlButton: Button? = null
+    private var screenCaptureRequestPending = false
     @Volatile private var loadedPageOrigin: String? = null
     private val bridgeSessionToken = UUID.randomUUID().toString()
 
@@ -85,12 +86,16 @@ class MainActivity : Activity() {
                 if (bitmap != null) {
                     screenPreview?.setImageBitmap(bitmap)
                     web.evaluateJavascript(
-                        "window.dispatchEvent(new CustomEvent('hinata-screen-frame'));",
+                        "window.dispatchEvent(new CustomEvent('hinata-screen-frame')); window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:true}}));",
                         null
                     )
                 }
             } else if (intent?.action == ScreenCaptureService.ACTION_SCREEN_STOPPED) {
                 hideScreenPreview()
+                web.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:false}}));",
+                    null
+                )
             }
         }
     }
@@ -189,6 +194,10 @@ class MainActivity : Activity() {
             if (isControlBridgeAllowed(token)) latestScreenFrame ?: "" else ""
 
         @JavascriptInterface
+        fun isScreenShareActive(token: String): Boolean =
+            isControlBridgeAllowed(token) && latestScreenFrame != null
+
+        @JavascriptInterface
         fun getVisibleUi(token: String): String {
             if (!isControlBridgeAllowed(token) || !HinataAccessibilityService.isArmed(this@MainActivity)) return "[]"
             return HinataAccessibilityService.readVisibleUi()
@@ -202,27 +211,42 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun requestTap(token: String, x: Int, y: Int): Boolean {
-            if (!isControlBridgeAllowed(token) || !isAutomationReady() || !isValidPoint(x, y)) return false
-            runOnUiThread { HinataAccessibilityService.requestTap(x, y) }
-            return true
+        fun requestTap(token: String, x: Int, y: Int): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || !isValidPoint(x, y)) return ""
+            val actionId = UUID.randomUUID().toString()
+            runOnUiThread { HinataAccessibilityService.requestTap(actionId, x, y) }
+            return actionId
         }
 
         @JavascriptInterface
-        fun requestSwipe(token: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Boolean {
+        fun requestSwipe(token: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): String {
             if (!isControlBridgeAllowed(token) || !isAutomationReady() ||
                 !isValidPoint(x1, y1) || !isValidPoint(x2, y2)
-            ) return false
+            ) return ""
+            val actionId = UUID.randomUUID().toString()
             val duration = durationMs.coerceIn(100, 2000).toLong()
-            runOnUiThread { HinataAccessibilityService.requestSwipe(x1, y1, x2, y2, duration) }
-            return true
+            runOnUiThread { HinataAccessibilityService.requestSwipe(actionId, x1, y1, x2, y2, duration) }
+            return actionId
         }
 
         @JavascriptInterface
-        fun requestTypeText(token: String, text: String): Boolean {
-            if (!isControlBridgeAllowed(token) || !isAutomationReady() || text.isBlank() || text.length > 500) return false
-            runOnUiThread { HinataAccessibilityService.requestTypeText(text) }
-            return true
+        fun requestTypeText(token: String, text: String): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || text.isBlank() || text.length > 500) return ""
+            val actionId = UUID.randomUUID().toString()
+            runOnUiThread { HinataAccessibilityService.requestTypeText(actionId, text) }
+            return actionId
+        }
+
+        @JavascriptInterface
+        fun getUiActionStatus(token: String, actionId: String): String {
+            if (!isControlBridgeAllowed(token) || actionId.length != 36) return "unknown"
+            return HinataAccessibilityService.actionStatus(actionId)
+        }
+
+        @JavascriptInterface
+        fun cancelUiAction(token: String, actionId: String): Boolean {
+            if (!isControlBridgeAllowed(token) || actionId.length != 36) return false
+            return HinataAccessibilityService.cancelAction(actionId)
         }
 
         @JavascriptInterface
@@ -385,8 +409,10 @@ class MainActivity : Activity() {
     }
 
     private fun requestScreenCapture() {
+        if (latestScreenFrame != null || screenCaptureRequestPending) return
         val intent = projectionManager?.createScreenCaptureIntent()
         if (intent != null) {
+            screenCaptureRequestPending = true
             startActivityForResult(intent, REQ_SCREEN_CAPTURE)
         }
     }
@@ -667,6 +693,7 @@ class MainActivity : Activity() {
             fileCallback = null
         }
         if (requestCode == REQ_SCREEN_CAPTURE) {
+            screenCaptureRequestPending = false
             if (resultCode == Activity.RESULT_OK && data != null) {
                 val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
                     action = ScreenCaptureService.ACTION_START
@@ -679,6 +706,11 @@ class MainActivity : Activity() {
                     startService(serviceIntent)
                 }
                 showScreenPreview()
+            } else {
+                web.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:false}}));",
+                    null
+                )
             }
         }
     }

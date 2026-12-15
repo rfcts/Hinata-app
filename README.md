@@ -20,11 +20,14 @@ The configured Hinata page can use this native bridge:
 const token = window.HinataNativeSession;
 const visibleUi = JSON.parse(HinataApp.getVisibleUi(token));
 HinataApp.movePointer(token, x, y);
-HinataApp.requestTap(token, x, y);
-HinataApp.requestSwipe(token, x1, y1, x2, y2, 400);
-HinataApp.requestTypeText(token, text);
+const actionId = HinataApp.requestTap(token, x, y);
+const actionStatus = HinataApp.getUiActionStatus(token, actionId);
+const swipeId = HinataApp.requestSwipe(token, x1, y1, x2, y2, 400);
+const typeId = HinataApp.requestTypeText(token, text);
 const screenFrame = HinataApp.getLatestScreenFrame(token);
+HinataApp.cancelUiAction(token, actionId);
 ```
 
 Coordinates in `visibleUi` are screen pixels. The AI webpage must call these methods
-to make the assistant act; this repository provides the Android control layer.
+to make the assistant act. Action IDs can be polled until their status is `completed`,
+`denied`, `cancelled`, or `failed`. This repository provides the Android control layer.

@@ -42,6 +42,7 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private val handler = Handler(Looper.getMainLooper())
     private var lastFrameTime = 0L
+    private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -102,6 +103,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {
+        if (mediaProjection != null) return
+        stopping = false
         startForeground(NOTIFICATION_ID, createNotification())
 
         val metrics = resources.displayMetrics
@@ -182,12 +185,15 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopCapture() {
+        if (stopping) return
+        stopping = true
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
         imageReader = null
-        mediaProjection?.stop()
+        val projection = mediaProjection
         mediaProjection = null
+        projection?.stop()
         sendBroadcast(Intent(ACTION_SCREEN_STOPPED).setPackage(packageName))
         stopForeground(true)
         stopSelf()

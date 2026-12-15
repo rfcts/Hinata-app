@@ -10,6 +10,8 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -22,6 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 
 class HinataAccessibilityService : AccessibilityService() {
@@ -34,8 +37,25 @@ class HinataAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var connectedService: HinataAccessibilityService? = null
+        private val actionStates = ConcurrentHashMap<String, String>()
 
         fun isConnected(): Boolean = connectedService != null
+
+        fun actionStatus(actionId: String): String = actionStates[actionId] ?: "unknown"
+
+        fun cancelAction(actionId: String): Boolean {
+            if (!validActionId(actionId) || actionStates[actionId] != "pending") return false
+            val service = connectedService ?: return false
+            Handler(Looper.getMainLooper()).post {
+                if (actionStates[actionId] != "pending") return@post
+                if (service.confirmationActionId == actionId) {
+                    service.hideActionConfirmation("cancelled")
+                } else {
+                    setActionStatus(actionId, "cancelled")
+                }
+            }
+            return true
+        }
 
         fun setArmed(context: Context, armed: Boolean) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -53,12 +73,26 @@ class HinataAccessibilityService : AccessibilityService() {
 
         fun movePointerTo(x: Int, y: Int): Boolean = connectedService?.movePointer(x, y) ?: false
 
-        fun requestTap(x: Int, y: Int): Boolean = connectedService?.requestTap(x, y) ?: false
+        fun requestTap(actionId: String, x: Int, y: Int): Boolean =
+            connectedService?.requestTap(actionId, x, y) ?: false
 
-        fun requestSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
-            connectedService?.requestSwipe(x1, y1, x2, y2, durationMs) ?: false
+        fun requestSwipe(actionId: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
+            connectedService?.requestSwipe(actionId, x1, y1, x2, y2, durationMs) ?: false
 
-        fun requestTypeText(text: String): Boolean = connectedService?.requestTypeText(text) ?: false
+        fun requestTypeText(actionId: String, text: String): Boolean =
+            connectedService?.requestTypeText(actionId, text) ?: false
+
+        private fun validActionId(actionId: String): Boolean =
+            actionId.length == 36 && actionId.matches(Regex("[a-fA-F0-9-]+"))
+
+        private fun setActionStatus(actionId: String, status: String) {
+            if (!validActionId(actionId)) return
+            actionStates[actionId] = status
+            if (actionStates.size > 64) {
+                val oldKeys = actionStates.keys.take(actionStates.size - 64)
+                oldKeys.forEach(actionStates::remove)
+            }
+        }
     }
 
     private lateinit var windowManager: WindowManager
@@ -67,6 +101,7 @@ class HinataAccessibilityService : AccessibilityService() {
     private var stopBadge: TextView? = null
     private var stopBadgeParams: WindowManager.LayoutParams? = null
     private var confirmationOverlay: View? = null
+    private var confirmationActionId: String? = null
     private var armed = false
 
     override fun onServiceConnected() {
@@ -201,33 +236,59 @@ class HinataAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun performTap(x: Int, y: Int): Boolean {
-        if (!armed) return false
+    private fun performTap(actionId: String, x: Int, y: Int): Boolean {
+        if (!armed) {
+            setActionStatus(actionId, "failed")
+            return false
+        }
         movePointer(x, y)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        return dispatchGesture(
+        val accepted = dispatchGesture(
             GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
                 .build(),
-            null,
+            object : GestureDescription.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    setActionStatus(actionId, "completed")
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    setActionStatus(actionId, "failed")
+                }
+            },
             null
         )
+        setActionStatus(actionId, if (accepted) "running" else "failed")
+        return accepted
     }
 
-    private fun performSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
-        if (!armed) return false
+    private fun performSwipe(actionId: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        if (!armed) {
+            setActionStatus(actionId, "failed")
+            return false
+        }
         movePointer(x1, y1)
         val path = Path().apply {
             moveTo(x1.toFloat(), y1.toFloat())
             lineTo(x2.toFloat(), y2.toFloat())
         }
-        return dispatchGesture(
+        val accepted = dispatchGesture(
             GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
                 .build(),
-            null,
+            object : GestureDescription.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    setActionStatus(actionId, "completed")
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    setActionStatus(actionId, "failed")
+                }
+            },
             null
         )
+        setActionStatus(actionId, if (accepted) "running" else "failed")
+        return accepted
     }
 
     private fun performTypeText(text: String): Boolean {
@@ -241,37 +302,43 @@ class HinataAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun requestTap(x: Int, y: Int): Boolean {
-        if (!armed) return false
+    private fun requestTap(actionId: String, x: Int, y: Int): Boolean {
+        if (!armed || !validActionId(actionId)) return false
+        setActionStatus(actionId, "pending")
         val target = findTargetAt(x, y)
         if (target == null || target.requiresConfirmation) {
             val label = target?.label ?: "an unlabeled screen element"
-            return showActionConfirmation("Tap $label?") { performTap(x, y) }
+            return showActionConfirmation(actionId, "Tap $label?") { performTap(actionId, x, y) }
         }
-        return performTap(x, y)
+        return performTap(actionId, x, y)
     }
 
-    private fun requestSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
-        if (!armed) return false
+    private fun requestSwipe(actionId: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        if (!armed || !validActionId(actionId)) return false
+        setActionStatus(actionId, "pending")
         val target = findTargetAt(x1, y1)
         if (target == null || target.requiresConfirmation) {
             val label = target?.label ?: "an unlabeled screen area"
-            return showActionConfirmation("Swipe from $label?") {
-                performSwipe(x1, y1, x2, y2, durationMs)
+            return showActionConfirmation(actionId, "Swipe from $label?") {
+                performSwipe(actionId, x1, y1, x2, y2, durationMs)
             }
         }
-        return performSwipe(x1, y1, x2, y2, durationMs)
+        return performSwipe(actionId, x1, y1, x2, y2, durationMs)
     }
 
-    private fun requestTypeText(text: String): Boolean {
-        if (!armed || text.isBlank() || text.length > 500) return false
-        return showActionConfirmation("Enter this text in the focused field?\n\n$text") {
-            performTypeText(text)
+    private fun requestTypeText(actionId: String, text: String): Boolean {
+        if (!armed || !validActionId(actionId) || text.isBlank() || text.length > 500) return false
+        setActionStatus(actionId, "pending")
+        return showActionConfirmation(actionId, "Enter this text in the focused field?\n\n$text") {
+            setActionStatus(actionId, if (performTypeText(text)) "completed" else "failed")
         }
     }
 
-    private fun showActionConfirmation(message: String, onApprove: () -> Unit): Boolean {
-        if (confirmationOverlay != null || !armed) return false
+    private fun showActionConfirmation(actionId: String, message: String, onApprove: () -> Unit): Boolean {
+        if (confirmationOverlay != null || !armed) {
+            setActionStatus(actionId, "failed")
+            return false
+        }
 
         val density = resources.displayMetrics.density
         val panel = LinearLayout(this).apply {
@@ -293,7 +360,7 @@ class HinataAccessibilityService : AccessibilityService() {
         }
         val cancel = Button(this).apply {
             text = "Cancel"
-            setOnClickListener { hideActionConfirmation() }
+            setOnClickListener { hideActionConfirmation("denied") }
         }
         val approve = Button(this).apply {
             text = "Allow once"
@@ -331,14 +398,19 @@ class HinataAccessibilityService : AccessibilityService() {
         try {
             windowManager.addView(frame, params)
             confirmationOverlay = frame
+            confirmationActionId = actionId
             return true
         } catch (_: SecurityException) {
+            setActionStatus(actionId, "failed")
             Toast.makeText(this, "Could not show action approval. No action was performed.", Toast.LENGTH_LONG).show()
             return false
         }
     }
 
-    private fun hideActionConfirmation() {
+    private fun hideActionConfirmation(status: String? = null) {
+        confirmationActionId?.let { actionId ->
+            if (status != null) setActionStatus(actionId, status)
+        }
         confirmationOverlay?.let {
             try {
                 windowManager.removeView(it)
@@ -347,6 +419,7 @@ class HinataAccessibilityService : AccessibilityService() {
             }
         }
         confirmationOverlay = null
+        confirmationActionId = null
     }
 
     private fun showOverlays() {
@@ -406,7 +479,7 @@ class HinataAccessibilityService : AccessibilityService() {
     }
 
     private fun hideOverlays() {
-        hideActionConfirmation()
+        hideActionConfirmation("denied")
         cursorView?.let {
             try {
                 windowManager.removeView(it)
