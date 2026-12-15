@@ -14,16 +14,15 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
-
-      - uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: latest
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 8.7
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
@@ -33,4 +32,3 @@ jobs:
           name: hinata-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          
