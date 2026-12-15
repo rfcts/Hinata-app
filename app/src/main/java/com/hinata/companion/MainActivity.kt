@@ -65,6 +65,7 @@ class MainActivity : Activity() {
     private var screenPreview: ImageView? = null
     private var screenPreviewContainer: FrameLayout? = null
     private var latestScreenFrame: String? = null
+    private var screenShareButton: Button? = null
 
     private val screenFrameReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -174,6 +175,7 @@ class MainActivity : Activity() {
             )
         )
         setContentView(root)
+        showScreenShareButton(root)
 
         val s = web.settings
         s.javaScriptEnabled = true
@@ -296,7 +298,26 @@ class MainActivity : Activity() {
         hideScreenPreview()
     }
 
+    private fun showScreenShareButton(root: FrameLayout) {
+        val density = resources.displayMetrics.density
+        val button = Button(this)
+        button.text = "SHARE SCREEN"
+        button.textSize = 12f
+        button.setTextColor(Color.WHITE)
+        button.setBackgroundColor(Color.argb(230, 147, 51, 234))
+        button.setOnClickListener { requestScreenCapture() }
+        val params = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.START
+        )
+        params.setMargins((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
+        root.addView(button, params)
+        screenShareButton = button
+    }
+
     private fun showScreenPreview() {
+        screenShareButton?.visibility = View.GONE
         if (screenPreviewContainer != null) return
 
         val container = FrameLayout(this)
@@ -336,6 +357,7 @@ class MainActivity : Activity() {
         screenPreviewContainer = null
         screenPreview = null
         latestScreenFrame = null
+        screenShareButton?.visibility = View.VISIBLE
     }
 
     private fun startWakeWordListening() {
