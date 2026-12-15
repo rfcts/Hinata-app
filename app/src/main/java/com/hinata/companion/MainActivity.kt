@@ -30,7 +30,7 @@ import java.util.Locale
 
 class MainActivity : Activity() {
 
-    companion object {
+    companion companion {
         const val DEFAULT_URL = "http://localhost:4040/hinata.html"
         const val PREFS = "hinata"
         const val KEY_URL = "url"
@@ -82,12 +82,18 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun startWakeWord() {
-            runOnUiThread { startWakeWordListening() }
+            runOnUiThread {
+                wakeWordEnabled = true
+                startWakeWordListening()
+            }
         }
 
         @JavascriptInterface
         fun stopWakeWord() {
-            runOnUiThread { stopWakeWordListening() }
+            runOnUiThread {
+                wakeWordEnabled = false
+                stopWakeWordListening()
+            }
         }
     }
 
@@ -239,7 +245,6 @@ class MainActivity : Activity() {
     }
 
     private fun stopWakeWordListening() {
-        wakeWordEnabled = false
         restartWakeWordRunnable?.let(mainHandler::removeCallbacks)
         restartWakeWordRunnable = null
         try {
@@ -366,7 +371,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        startWakeWordListening()
+        if (wakeWordEnabled) startWakeWordListening()
     }
 
     override fun onPause() {
