@@ -80,7 +80,7 @@ class MainActivity : Activity() {
                         null
                     )
                 }
-            } else if (intent.action == ScreenCaptureService.ACTION_SCREEN_STOPPED) {
+            } else if (intent?.action == ScreenCaptureService.ACTION_SCREEN_STOPPED) {
                 hideScreenPreview()
             }
         }
