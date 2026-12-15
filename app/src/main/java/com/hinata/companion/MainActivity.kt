@@ -30,7 +30,7 @@ import java.util.Locale
 
 class MainActivity : Activity() {
 
-    companion companion {
+    companion object {
         const val DEFAULT_URL = "http://localhost:4040/hinata.html"
         const val PREFS = "hinata"
         const val KEY_URL = "url"
