@@ -134,7 +134,7 @@ class ScreenCaptureService : Service() {
                     val output = ByteArrayOutputStream()
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 55, output)
                     val frame = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
-                    val broadcast = Intent(ACTION_SCREEN_FRAME).apply {
+                    val broadcast = Intent(ACTION_SCREEN_FRAME).setPackage(packageName).apply {
                         putExtra(EXTRA_FRAME, frame)
                     }
                     sendBroadcast(broadcast)
@@ -188,7 +188,7 @@ class ScreenCaptureService : Service() {
         imageReader = null
         mediaProjection?.stop()
         mediaProjection = null
-        sendBroadcast(Intent(ACTION_SCREEN_STOPPED))
+        sendBroadcast(Intent(ACTION_SCREEN_STOPPED).setPackage(packageName))
         stopForeground(true)
         stopSelf()
     }
