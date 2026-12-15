@@ -4,8 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -14,6 +20,10 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.WindowManager
+import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -26,6 +36,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import java.util.Locale
 
 class MainActivity : Activity() {
@@ -37,6 +49,7 @@ class MainActivity : Activity() {
         const val REQ_FILE = 1001
         const val REQ_PERM = 1002
         const val REQ_WAKE_MIC = 1003
+        const val REQ_SCREEN_CAPTURE = 1004
     }
 
     private lateinit var web: WebView
@@ -48,6 +61,30 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var restartWakeWordRunnable: Runnable? = null
     private var isListeningForWakeWord = false
+    private var projectionManager: MediaProjectionManager? = null
+    private var screenPreview: ImageView? = null
+    private var screenPreviewContainer: FrameLayout? = null
+    private var latestScreenFrame: String? = null
+
+    private val screenFrameReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ScreenCaptureService.ACTION_SCREEN_FRAME) {
+                val frame = intent.getStringExtra(ScreenCaptureService.EXTRA_FRAME) ?: return
+                latestScreenFrame = frame
+                val bytes = Base64.decode(frame, Base64.DEFAULT)
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (bitmap != null) {
+                    screenPreview?.setImageBitmap(bitmap)
+                    web.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('hinata-screen-frame'));",
+                        null
+                    )
+                }
+            } else if (intent.action == ScreenCaptureService.ACTION_SCREEN_STOPPED) {
+                hideScreenPreview()
+            }
+        }
+    }
 
     private fun homeUrl(): String =
         getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URL, DEFAULT_URL) ?: DEFAULT_URL
@@ -95,6 +132,19 @@ class MainActivity : Activity() {
                 stopWakeWordListening()
             }
         }
+
+        @JavascriptInterface
+        fun startScreenShare() {
+            runOnUiThread { requestScreenCapture() }
+        }
+
+        @JavascriptInterface
+        fun stopScreenShare() {
+            runOnUiThread { stopScreenCapture() }
+        }
+
+        @JavascriptInterface
+        fun getLatestScreenFrame(): String = latestScreenFrame ?: ""
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -102,9 +152,28 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WebView.setWebContentsDebuggingEnabled(true)
+        projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+
+        val filter = IntentFilter().apply {
+            addAction(ScreenCaptureService.ACTION_SCREEN_FRAME)
+            addAction(ScreenCaptureService.ACTION_SCREEN_STOPPED)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenFrameReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenFrameReceiver, filter)
+        }
 
         web = WebView(this)
-        setContentView(web)
+        val root = FrameLayout(this)
+        root.addView(
+            web,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(root)
 
         val s = web.settings
         s.javaScriptEnabled = true
@@ -210,6 +279,63 @@ class MainActivity : Activity() {
         } else {
             startWakeWordListening()
         }
+    }
+
+    private fun requestScreenCapture() {
+        val intent = projectionManager?.createScreenCaptureIntent()
+        if (intent != null) {
+            startActivityForResult(intent, REQ_SCREEN_CAPTURE)
+        }
+    }
+
+    private fun stopScreenCapture() {
+        val intent = Intent(this, ScreenCaptureService::class.java).apply {
+            action = ScreenCaptureService.ACTION_STOP
+        }
+        startService(intent)
+        hideScreenPreview()
+    }
+
+    private fun showScreenPreview() {
+        if (screenPreviewContainer != null) return
+
+        val container = FrameLayout(this)
+        container.setBackgroundColor(Color.BLACK)
+        val preview = ImageView(this)
+        preview.scaleType = ImageView.ScaleType.FIT_CENTER
+        container.addView(preview, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+
+        val close = Button(this)
+        close.text = "STOP"
+        close.textSize = 12f
+        close.setTextColor(Color.WHITE)
+        close.setBackgroundColor(Color.argb(220, 220, 38, 38))
+        close.setOnClickListener { stopScreenCapture() }
+        val closeParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        )
+        closeParams.setMargins(8, 8, 8, 8)
+        container.addView(close, closeParams)
+
+        val density = resources.displayMetrics.density
+        val params = FrameLayout.LayoutParams((280 * density).toInt(), (158 * density).toInt())
+        params.gravity = Gravity.BOTTOM or Gravity.END
+        params.setMargins((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
+        (findViewById<FrameLayout>(android.R.id.content)).addView(container, params)
+
+        screenPreview = preview
+        screenPreviewContainer = container
+    }
+
+    private fun hideScreenPreview() {
+        screenPreviewContainer?.let {
+            (it.parent as? FrameLayout)?.removeView(it)
+        }
+        screenPreviewContainer = null
+        screenPreview = null
+        latestScreenFrame = null
     }
 
     private fun startWakeWordListening() {
@@ -367,6 +493,21 @@ class MainActivity : Activity() {
             fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             fileCallback = null
         }
+        if (requestCode == REQ_SCREEN_CAPTURE) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                    action = ScreenCaptureService.ACTION_START
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                    putExtra(ScreenCaptureService.EXTRA_DATA, data)
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+                showScreenPreview()
+            }
+        }
     }
 
     override fun onResume() {
@@ -386,6 +527,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopWakeWordListening()
+        try {
+            unregisterReceiver(screenFrameReceiver)
+        } catch (_: Exception) {
+        }
         web.destroy()
         super.onDestroy()
     }
