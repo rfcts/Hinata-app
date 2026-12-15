@@ -20,7 +20,6 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           cmdline-tools-version: latest
-          accept-sdk-licenses: true
 
       - uses: gradle/actions/setup-gradle@v4
         with:
