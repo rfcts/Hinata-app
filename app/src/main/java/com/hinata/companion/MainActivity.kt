@@ -8,6 +8,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
@@ -21,14 +26,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import java.util.Locale
 
-/**
- * Phase 1: a WebView shell that opens the Hinata page served by the Termux server.
- * - camera / mic permission for the page (video call, camera frames)
- * - file chooser (photo / video / file attach)
- * - alert / confirm / prompt dialogs
- * - friendly error page with a field to change the server URL
- */
 class MainActivity : Activity() {
 
     companion object {
@@ -37,11 +36,18 @@ class MainActivity : Activity() {
         const val KEY_URL = "url"
         const val REQ_FILE = 1001
         const val REQ_PERM = 1002
+        const val REQ_WAKE_MIC = 1003
     }
 
     private lateinit var web: WebView
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPerm: PermissionRequest? = null
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var wakeWordEnabled = true
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var restartWakeWordRunnable: Runnable? = null
+    private var isListeningForWakeWord = false
 
     private fun homeUrl(): String =
         getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URL, DEFAULT_URL) ?: DEFAULT_URL
@@ -49,7 +55,6 @@ class MainActivity : Activity() {
     private fun has(p: String): Boolean =
         checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
-    /** Small bridge used only by the built-in error page. */
     inner class Bridge {
         @JavascriptInterface
         fun setUrl(u: String) {
@@ -62,6 +67,27 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun retry() {
             runOnUiThread { web.loadUrl(homeUrl()) }
+        }
+
+        @JavascriptInterface
+        fun setWakeWordEnabled(enabled: Boolean) {
+            runOnUiThread {
+                wakeWordEnabled = enabled
+                if (enabled) startWakeWordListening() else stopWakeWordListening()
+            }
+        }
+
+        @JavascriptInterface
+        fun isWakeWordEnabled(): Boolean = wakeWordEnabled
+
+        @JavascriptInterface
+        fun startWakeWord() {
+            runOnUiThread { startWakeWordListening() }
+        }
+
+        @JavascriptInterface
+        fun stopWakeWord() {
+            runOnUiThread { stopWakeWordListening() }
         }
     }
 
@@ -152,7 +178,6 @@ class MainActivity : Activity() {
                     .setMessage(message)
                     .setPositiveButton("OK") { _, _ -> result.confirm() }
                     .setNegativeButton("Cancel") { _, _ -> result.cancel() }
-                    .setOnCancelListener { result.cancel() }
                     .show()
                 return true
             }
@@ -167,13 +192,133 @@ class MainActivity : Activity() {
                     .setView(input)
                     .setPositiveButton("OK") { _, _ -> result.confirm(input.text.toString()) }
                     .setNegativeButton("Cancel") { _, _ -> result.cancel() }
-                    .setOnCancelListener { result.cancel() }
                     .show()
                 return true
             }
         }
 
         web.loadUrl(homeUrl())
+
+        if (!has(Manifest.permission.RECORD_AUDIO)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_WAKE_MIC)
+        } else {
+            startWakeWordListening()
+        }
+    }
+
+    private fun startWakeWordListening() {
+        if (!wakeWordEnabled || isListeningForWakeWord) return
+        if (!has(Manifest.permission.RECORD_AUDIO)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_WAKE_MIC)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+
+        mainHandler.post {
+            if (speechRecognizer == null) {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                    setRecognitionListener(WakeWordListener())
+                }
+            }
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            }
+
+            try {
+                isListeningForWakeWord = true
+                speechRecognizer?.startListening(intent)
+            } catch (_: Exception) {
+                isListeningForWakeWord = false
+                scheduleWakeWordRestart()
+            }
+        }
+    }
+
+    private fun stopWakeWordListening() {
+        wakeWordEnabled = false
+        restartWakeWordRunnable?.let(mainHandler::removeCallbacks)
+        restartWakeWordRunnable = null
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+        isListeningForWakeWord = false
+    }
+
+    private fun scheduleWakeWordRestart(delayMs: Long = 700) {
+        if (!wakeWordEnabled) return
+        restartWakeWordRunnable?.let(mainHandler::removeCallbacks)
+        val runnable = Runnable {
+            restartWakeWordRunnable = null
+            if (wakeWordEnabled) {
+                speechRecognizer?.destroy()
+                speechRecognizer = null
+                isListeningForWakeWord = false
+                startWakeWordListening()
+            }
+        }
+        restartWakeWordRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun containsWakePhrase(text: String): Boolean {
+        val normalized = text.lowercase(Locale.ROOT)
+            .replace("[-.,!?]".toRegex(), " ")
+            .replace("\\s+".toRegex(), " ")
+            .trim()
+        return normalized.contains("hey hinata") || normalized.contains("hay hinata") || normalized.contains("hi hinata")
+    }
+
+    private fun dispatchWakeWord(phrase: String) {
+        val escaped = phrase.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", " ")
+        mainHandler.post {
+            web.evaluateJavascript("""
+                window.dispatchEvent(new CustomEvent('hinata-wake-word', {
+                    detail: { phrase: '$escaped' }
+                }));
+            """.trimIndent(), null)
+        }
+        scheduleWakeWordRestart(1200)
+    }
+
+    private inner class WakeWordListener : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+
+        override fun onPartialResults(partialResults: Bundle) {
+            val phrases = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+            for (phrase in phrases) {
+                if (containsWakePhrase(phrase)) {
+                    dispatchWakeWord(phrase)
+                    break
+                }
+            }
+        }
+
+        override fun onResults(results: Bundle) {
+            val phrases = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: emptyList()
+            val matched = phrases.firstOrNull(::containsWakePhrase)
+            if (matched != null) dispatchWakeWord(matched) else scheduleWakeWordRestart()
+        }
+
+        override fun onError(error: Int) {
+            isListeningForWakeWord = false
+            val delay = if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) 5000L else 900L
+            scheduleWakeWordRestart(delay)
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
     private fun showError(failedUrl: String) {
@@ -204,6 +349,10 @@ class MainActivity : Activity() {
                 if (ok) req.grant(req.resources) else req.deny()
             }
         }
+        if (requestCode == REQ_WAKE_MIC) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) startWakeWordListening()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -215,12 +364,23 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        startWakeWordListening()
+    }
+
+    override fun onPause() {
+        stopWakeWordListening()
+        super.onPause()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (web.canGoBack()) web.goBack() else super.onBackPressed()
     }
 
     override fun onDestroy() {
+        stopWakeWordListening()
         web.destroy()
         super.onDestroy()
     }
