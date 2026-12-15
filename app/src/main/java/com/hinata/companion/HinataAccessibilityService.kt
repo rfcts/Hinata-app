@@ -247,7 +247,7 @@ class HinataAccessibilityService : AccessibilityService() {
             GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
                 .build(),
-            object : GestureDescription.GestureResultCallback() {
+            object : AccessibilityService.GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     setActionStatus(actionId, "completed")
                 }
@@ -276,7 +276,7 @@ class HinataAccessibilityService : AccessibilityService() {
             GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
                 .build(),
-            object : GestureDescription.GestureResultCallback() {
+            object : AccessibilityService.GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     setActionStatus(actionId, "completed")
                 }
