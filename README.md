@@ -35,3 +35,33 @@ HinataApp.cancelUiAction(token, actionId);
 Coordinates in `visibleUi` are screen pixels. The AI webpage must call these methods
 to make the assistant act. Action IDs can be polled until their status is `completed`,
 `denied`, `cancelled`, or `failed`. This repository provides the Android control layer.
+
+## Incoming call AI (foundation)
+
+The app includes an Android `InCallService` for SIM incoming calls and a configurable
+Fish AI Studio TTS player. Tap **CALL AI OFF** in the live control panel to enable:
+
+- Android asks for call permissions.
+- Android asks you to make Hinata the default dialer.
+- The app answers each incoming call when the toggle is enabled.
+- Microphone recognition results are sent to the Hinata page as
+  `hinata-call-utterance`; the page can reply through
+  `HinataApp.speakCallText(token, text)`.
+
+Configure Fish TTS from the localhost Hinata page:
+
+```js
+HinataApp.configureFishTts(
+  window.HinataNativeSession,
+  "FISH_API_KEY",
+  "85759ebb9f0141a3a64960b950d1b276",
+  "https://api.fish.audio/v1/tts",
+  "Hello, this is Hinata."
+);
+```
+
+Do not commit API keys. The app stores the runtime key with Android Keystore-backed
+AES/GCM encryption. Tap **CALL AI OFF** for the one-time setup dialog and enter the
+key on the device. The exact Fish API request/response format must match the account's
+API documentation. Android OEM behavior and carrier restrictions can prevent automatic
+answering; recording calls requires local legal compliance and caller consent.

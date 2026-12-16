@@ -19,9 +19,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.app.role.RoleManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.util.Base64
@@ -57,6 +59,7 @@ class MainActivity : Activity() {
         const val REQ_PERM = 1002
         const val REQ_WAKE_MIC = 1003
         const val REQ_SCREEN_CAPTURE = 1004
+        const val REQ_CALL_PERMISSIONS = 1005
     }
 
     private lateinit var web: WebView
@@ -76,6 +79,7 @@ class MainActivity : Activity() {
     private var controlButton: Button? = null
     private var micButton: Button? = null
     private var screenCaptureRequestPending = false
+    private var callButton: Button? = null
     @Volatile private var loadedPageOrigin: String? = null
     private val bridgeSessionToken = UUID.randomUUID().toString()
 
@@ -179,6 +183,47 @@ class MainActivity : Activity() {
                 wakeWordEnabled = false
                 stopWakeWordListening()
             }
+        }
+
+        @JavascriptInterface
+        fun configureFishTts(token: String, apiKey: String, voiceId: String, endpoint: String, greeting: String) {
+            if (!isControlBridgeAllowed(token)) return
+            HinataFishTts.configure(this@MainActivity, apiKey, voiceId, endpoint)
+            HinataFishTts.setGreeting(this@MainActivity, greeting)
+        }
+
+        @JavascriptInterface
+        fun speakCallText(token: String, text: String) {
+            if (!isControlBridgeAllowed(token)) return
+            HinataFishTts.speak(this@MainActivity, text)
+        }
+
+        @JavascriptInterface
+        fun stopCallTts(token: String) {
+            if (!isControlBridgeAllowed(token)) return
+            HinataFishTts.stop()
+        }
+
+        @JavascriptInterface
+        fun setAutoAnswerCalls(enabled: Boolean) {
+            HinataInCallService.setEnabled(this@MainActivity, enabled)
+            runOnUiThread { updateLiveControlButtons() }
+        }
+
+        @JavascriptInterface
+        fun isAutoAnswerCallsEnabled(): Boolean =
+            HinataInCallService.isEnabled(this@MainActivity)
+
+        @JavascriptInterface
+        fun requestDefaultDialer(token: String) {
+            if (!isControlBridgeAllowed(token)) return
+            runOnUiThread { openDefaultDialerSettings() }
+        }
+
+        @JavascriptInterface
+        fun requestCallPermissions(token: String) {
+            if (!isControlBridgeAllowed(token)) return
+            runOnUiThread { requestCallPermissions() }
         }
 
         @JavascriptInterface
@@ -411,6 +456,67 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun requestCallPermissions() {
+        val needed = arrayOf(
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.ANSWER_PHONE_CALLS
+        ).filterNot(::has).toTypedArray()
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed, REQ_CALL_PERMISSIONS)
+        }
+    }
+
+    private fun showFishApiKeySetup() {
+        val input = EditText(this).apply {
+            hint = "Fish AI Studio API key"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Configure Fish voice")
+            .setMessage("Enter the Fish AI Studio API key once. It is encrypted locally and never added to the repository.")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val apiKey = input.text.toString().trim()
+                if (apiKey.isBlank()) return@setPositiveButton
+                HinataFishTts.configure(
+                    this,
+                    apiKey,
+                    HinataFishTts.DEFAULT_VOICE_ID,
+                    HinataFishTts.DEFAULT_ENDPOINT
+                )
+                HinataFishTts.setGreeting(this, "Hello, this is Hinata.")
+                requestCallPermissions()
+                openDefaultDialerSettings()
+                HinataInCallService.setEnabled(this, true)
+                updateLiveControlButtons()
+            }
+            .show()
+    }
+
+    private fun openDefaultDialerSettings() {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val roleManager = getSystemService(RoleManager::class.java)
+            if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_DIALER) &&
+                !roleManager.isRoleHeld(RoleManager.ROLE_DIALER)
+            ) {
+                startActivityForResult(
+                    roleManager.createRequestRoleIntent(RoleManager.ROLE_DIALER),
+                    REQ_CALL_PERMISSIONS
+                )
+                return
+            }
+        }
+        try {
+            startActivity(Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+                .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName))
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        }
+    }
+
     private fun requestScreenCapture() {
         if (latestScreenFrame != null || screenCaptureRequestPending) return
         val intent = projectionManager?.createScreenCaptureIntent()
@@ -477,10 +583,27 @@ class MainActivity : Activity() {
                 }
             }
         }
+        callButton = Button(this).apply {
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                if (!HinataFishTts.hasApiKey(this@MainActivity)) {
+                    showFishApiKeySetup()
+                    return@setOnClickListener
+                }
+                val enabled = !HinataInCallService.isEnabled(this@MainActivity)
+                if (enabled) {
+                    requestCallPermissions()
+                    openDefaultDialerSettings()
+                }
+                HinataInCallService.setEnabled(this@MainActivity, enabled)
+                updateLiveControlButtons()
+            }
+        }
 
         panel.addView(micButton)
         panel.addView(screenShareButton)
         panel.addView(controlButton)
+        panel.addView(callButton)
 
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -520,6 +643,14 @@ class MainActivity : Activity() {
             it.setBackgroundColor(
                 if (HinataAccessibilityService.isArmed(this)) Color.argb(255, 185, 28, 28)
                 else Color.argb(255, 37, 99, 235)
+            )
+        }
+        callButton?.let {
+            val enabled = HinataInCallService.isEnabled(this)
+            it.text = if (enabled) "CALL AI ON" else "CALL AI OFF"
+            it.setBackgroundColor(
+                if (enabled) Color.argb(255, 22, 163, 74)
+                else Color.argb(255, 82, 82, 91)
             )
         }
     }
@@ -717,6 +848,19 @@ class MainActivity : Activity() {
         scheduleWakeWordRestart(1200)
     }
 
+    private fun dispatchCallUtterance(text: String) {
+        val escaped = text.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", " ")
+        mainHandler.post {
+            web.evaluateJavascript("""
+                window.dispatchEvent(new CustomEvent('hinata-call-utterance', {
+                    detail: { text: '$escaped' }
+                }));
+            """.trimIndent(), null)
+        }
+    }
+
     private inner class WakeWordListener : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
         override fun onBeginningOfSpeech() {}
@@ -736,6 +880,9 @@ class MainActivity : Activity() {
 
         override fun onResults(results: Bundle) {
             val phrases = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: emptyList()
+            if (HinataInCallService.isEnabled(this@MainActivity)) {
+                phrases.firstOrNull()?.let(::dispatchCallUtterance)
+            }
             val matched = phrases.firstOrNull(::containsWakePhrase)
             if (matched != null) dispatchWakeWord(matched) else scheduleWakeWordRestart()
         }
@@ -780,6 +927,9 @@ class MainActivity : Activity() {
         if (requestCode == REQ_WAKE_MIC) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (granted) startWakeWordListening()
+        }
+        if (requestCode == REQ_CALL_PERMISSIONS) {
+            updateLiveControlButtons()
         }
     }
 
@@ -835,6 +985,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopWakeWordListening()
+        HinataFishTts.stop()
         try {
             unregisterReceiver(screenFrameReceiver)
         } catch (_: Exception) {
