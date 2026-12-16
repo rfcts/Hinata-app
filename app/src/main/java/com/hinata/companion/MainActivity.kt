@@ -41,6 +41,7 @@ import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import java.util.Locale
 import java.security.MessageDigest
 import java.util.UUID
@@ -72,6 +73,7 @@ class MainActivity : Activity() {
     @Volatile private var latestScreenFrame: String? = null
     private var screenShareButton: Button? = null
     private var controlButton: Button? = null
+    private var micButton: Button? = null
     private var screenCaptureRequestPending = false
     @Volatile private var loadedPageOrigin: String? = null
     private val bridgeSessionToken = UUID.randomUUID().toString()
@@ -85,6 +87,7 @@ class MainActivity : Activity() {
                 val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 if (bitmap != null) {
                     screenPreview?.setImageBitmap(bitmap)
+                    updateLiveControlButtons()
                     web.evaluateJavascript(
                         "window.dispatchEvent(new CustomEvent('hinata-screen-frame')); window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:true}}));",
                         null
@@ -286,8 +289,7 @@ class MainActivity : Activity() {
             )
         )
         setContentView(root)
-        showScreenShareButton(root)
-        showControlButton(root)
+        showLiveControlPanel(root)
 
         val s = web.settings
         s.javaScriptEnabled = true
@@ -425,6 +427,95 @@ class MainActivity : Activity() {
         hideScreenPreview()
     }
 
+    private fun showLiveControlPanel(root: FrameLayout) {
+        val density = resources.displayMetrics.density
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            setBackgroundColor(Color.argb(235, 23, 23, 27))
+            elevation = 16 * density
+        }
+
+        micButton = Button(this).apply {
+            text = "MIC ON"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(255, 147, 51, 234))
+            setOnClickListener {
+                wakeWordEnabled = !wakeWordEnabled
+                if (wakeWordEnabled) startWakeWordListening() else stopWakeWordListening()
+                updateLiveControlButtons()
+            }
+        }
+        screenShareButton = Button(this).apply {
+            text = "SCREEN"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(255, 37, 99, 235))
+            setOnClickListener {
+                if (latestScreenFrame == null) requestScreenCapture() else stopScreenCapture()
+            }
+        }
+        controlButton = Button(this).apply {
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                if (!HinataAccessibilityService.isConnected()) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Enable Hinata AI control")
+                        .setMessage(
+                            "Android Accessibility permission lets Hinata read visible screen labels " +
+                                "and control apps. Turn on “Hinata AI control” in Android settings."
+                        )
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Open settings") { _, _ ->
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                        .show()
+                } else {
+                    val enable = !HinataAccessibilityService.isArmed(this@MainActivity)
+                    HinataAccessibilityService.setArmed(this@MainActivity, enable)
+                    updateLiveControlButtons()
+                }
+            }
+        }
+
+        panel.addView(micButton)
+        panel.addView(screenShareButton)
+        panel.addView(controlButton)
+
+        val params = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        )
+        val margin = (12 * density).toInt()
+        params.setMargins(margin, margin, margin, margin)
+        root.addView(panel, params)
+        updateLiveControlButtons()
+    }
+
+    private fun updateLiveControlButtons() {
+        micButton?.let {
+            it.text = if (wakeWordEnabled) "MIC ON" else "MIC OFF"
+            it.setBackgroundColor(
+                if (wakeWordEnabled) Color.argb(255, 147, 51, 234)
+                else Color.argb(255, 82, 82, 91)
+            )
+        }
+        screenShareButton?.let {
+            it.text = if (latestScreenFrame == null) "SCREEN" else "STOP SCREEN"
+        }
+        controlButton?.let {
+            it.text = when {
+                !HinataAccessibilityService.isConnected() -> "AI CONTROL"
+                HinataAccessibilityService.isArmed(this) -> "STOP AI"
+                else -> "START AI"
+            }
+            it.setBackgroundColor(
+                if (HinataAccessibilityService.isArmed(this)) Color.argb(255, 185, 28, 28)
+                else Color.argb(255, 37, 99, 235)
+            )
+        }
+    }
+
     private fun showScreenShareButton(root: FrameLayout) {
         val density = resources.displayMetrics.density
         val button = Button(this)
@@ -494,7 +585,6 @@ class MainActivity : Activity() {
     }
 
     private fun showScreenPreview() {
-        screenShareButton?.visibility = View.GONE
         if (screenPreviewContainer != null) return
 
         val container = FrameLayout(this)
@@ -518,8 +608,8 @@ class MainActivity : Activity() {
         container.addView(close, closeParams)
 
         val density = resources.displayMetrics.density
-        val params = FrameLayout.LayoutParams((280 * density).toInt(), (158 * density).toInt())
-        params.gravity = Gravity.BOTTOM or Gravity.END
+        val params = FrameLayout.LayoutParams((220 * density).toInt(), (124 * density).toInt())
+        params.gravity = Gravity.TOP or Gravity.END
         params.setMargins((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
         (findViewById<FrameLayout>(android.R.id.content)).addView(container, params)
 
@@ -534,7 +624,7 @@ class MainActivity : Activity() {
         screenPreviewContainer = null
         screenPreview = null
         latestScreenFrame = null
-        screenShareButton?.visibility = View.VISIBLE
+        updateLiveControlButtons()
     }
 
     private fun startWakeWordListening() {
@@ -706,6 +796,7 @@ class MainActivity : Activity() {
                     startService(serviceIntent)
                 }
                 showScreenPreview()
+                updateLiveControlButtons()
             } else {
                 web.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:false}}));",
@@ -719,11 +810,13 @@ class MainActivity : Activity() {
         super.onResume()
         if (wakeWordEnabled) startWakeWordListening()
         updateControlButton()
+        updateLiveControlButtons()
         mainHandler.postDelayed({ updateControlButton() }, 1000)
     }
 
     override fun onPause() {
-        stopWakeWordListening()
+        // Keep wake-word listening active while the activity is in the background.
+        // Closing/destroying the activity is handled by onDestroy().
         super.onPause()
     }
 

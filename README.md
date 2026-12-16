@@ -14,6 +14,10 @@ The red **H STOP** badge disables control immediately. Password/editable field c
 are not included in the UI snapshot. Text entry always asks for approval; risky or
 unlabeled taps/swipes ask before acting (risk detection uses button text and is heuristic).
 
+The live Android control panel keeps the mic, screen sharing, and AI control together:
+`MIC ON/OFF`, `SCREEN/STOP SCREEN`, and `START AI/STOP AI`. Screen sharing shows a
+small live preview while the panel remains available.
+
 The configured Hinata page can use this native bridge:
 
 ```js
