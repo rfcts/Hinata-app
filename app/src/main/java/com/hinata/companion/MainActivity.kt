@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
@@ -490,6 +491,13 @@ class MainActivity : Activity() {
         params.setMargins(margin, margin, margin, margin)
         root.addView(panel, params)
         updateLiveControlButtons()
+
+        val visibleFrame = Rect()
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            root.rootView.getWindowVisibleDisplayFrame(visibleFrame)
+            val keyboardHeight = root.rootView.height - visibleFrame.bottom
+            panel.visibility = if (keyboardHeight > 180 * density) View.GONE else View.VISIBLE
+        }
     }
 
     private fun updateLiveControlButtons() {
@@ -644,7 +652,7 @@ class MainActivity : Activity() {
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             }
