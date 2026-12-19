@@ -3,19 +3,21 @@ package com.hinata.companion
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.KeyStore
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.concurrent.Executors
 
 object HinataFishTts {
     private const val PREFS = "hinata"
@@ -32,19 +34,34 @@ object HinataFishTts {
     const val DEFAULT_VOICE_ID = "85759ebb9f0141a3a64960b950d1b276"
 
     @Volatile private var player: MediaPlayer? = null
+    @Volatile var onEvent: ((status: String, detail: String) -> Unit)? = null
     private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     fun configure(context: Context, apiKey: String, voiceId: String, endpoint: String) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit()
-            .putString(KEY_VOICE_ID, voiceId.trim())
+            .putString(KEY_VOICE_ID, voiceId.trim().ifBlank { DEFAULT_VOICE_ID })
             .putString(KEY_ENDPOINT, endpoint.trim().ifBlank { DEFAULT_ENDPOINT })
             .apply()
         if (apiKey.isNotBlank()) {
-            prefs.edit()
-                .putString(KEY_ENCRYPTED_API_KEY, encryptApiKey(apiKey.trim()))
-                .apply()
+            val encrypted = encryptApiKey(apiKey.trim())
+            if (encrypted != null) {
+                prefs.edit().putString(KEY_ENCRYPTED_API_KEY, encrypted).apply()
+            } else {
+                emit("error", "Failed to encrypt Fish API key in Android Keystore")
+            }
         }
+    }
+
+    fun getConfigJson(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return JSONObject()
+            .put("configured", hasApiKey(context))
+            .put("voiceId", prefs.getString(KEY_VOICE_ID, DEFAULT_VOICE_ID) ?: DEFAULT_VOICE_ID)
+            .put("endpoint", prefs.getString(KEY_ENDPOINT, DEFAULT_ENDPOINT) ?: DEFAULT_ENDPOINT)
+            .put("greeting", prefs.getString(KEY_GREETING, "") ?: "")
+            .toString()
     }
 
     fun hasApiKey(context: Context): Boolean =
@@ -72,11 +89,17 @@ object HinataFishTts {
         val apiKey = getApiKey(context).orEmpty()
         val voiceId = prefs.getString(KEY_VOICE_ID, DEFAULT_VOICE_ID) ?: DEFAULT_VOICE_ID
         val endpoint = prefs.getString(KEY_ENDPOINT, DEFAULT_ENDPOINT) ?: DEFAULT_ENDPOINT
-        if (apiKey.isBlank()) return
+        if (apiKey.isBlank()) {
+            emit("error", "Fish TTS API key is not configured")
+            return
+        }
 
+        val appContext = context.applicationContext
         executor.execute {
             var connection: HttpURLConnection? = null
+            var audioFile: File? = null
             try {
+                emit("loading", text.take(80))
                 connection = URL(endpoint).openConnection() as HttpURLConnection
                 connection.requestMethod = "POST"
                 connection.setRequestProperty("Authorization", "Bearer $apiKey")
@@ -89,19 +112,30 @@ object HinataFishTts {
                     .put("text", text)
                     .put("reference_id", voiceId)
                     .put("format", "mp3")
-                connection.outputStream.use { it.write(body.toString().toByteBytes()) }
+                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
                 val status = connection.responseCode
                 val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-                val bytes = stream?.readBytes() ?: return@execute
-                if (status !in 200..299) return@execute
-
-                val audioFile = File.createTempFile("hinata-fish-", ".mp3", context.cacheDir)
-                audioFile.writeBytes(bytes)
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    play(context, audioFile)
+                val bytes = stream?.readBytes()
+                if (status !in 200..299) {
+                    val errText = bytes?.toString(Charsets.UTF_8)?.take(240).orEmpty()
+                    emit("error", "HTTP $status: $errText")
+                    return@execute
                 }
-            } catch (_: Exception) {
+                if (bytes == null || bytes.isEmpty()) {
+                    emit("error", "Fish TTS returned empty audio")
+                    return@execute
+                }
+
+                val file = File.createTempFile("hinata-fish-", ".mp3", appContext.cacheDir)
+                audioFile = file
+                file.writeBytes(bytes)
+                mainHandler.post {
+                    play(file)
+                }
+            } catch (e: Exception) {
+                audioFile?.delete()
+                emit("error", e.message ?: e.javaClass.simpleName)
             } finally {
                 connection?.disconnect()
             }
@@ -109,12 +143,23 @@ object HinataFishTts {
     }
 
     fun stop() {
+        val current = player
+        player = null
         try {
-            player?.stop()
+            current?.stop()
         } catch (_: Exception) {
         }
-        player?.release()
-        player = null
+        try {
+            current?.release()
+        } catch (_: Exception) {
+        }
+        emit("stopped", "")
+    }
+
+    private fun emit(status: String, detail: String) {
+        mainHandler.post {
+            onEvent?.invoke(status, detail)
+        }
     }
 
     private fun getSecretKey(): SecretKey {
@@ -168,32 +213,38 @@ object HinataFishTts {
         }
     }
 
-    private fun play(context: Context, file: File) {
+    private fun play(file: File) {
         stop()
-        val mediaPlayer = MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            setOnCompletionListener {
-                it.release()
-                if (player === it) player = null
-                file.delete()
+        try {
+            val mediaPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setOnCompletionListener {
+                    it.release()
+                    if (player === it) player = null
+                    file.delete()
+                    emit("completed", "")
+                }
+                setOnErrorListener { mp, what, extra ->
+                    mp.release()
+                    if (player === mp) player = null
+                    file.delete()
+                    emit("error", "MediaPlayer error $what/$extra")
+                    true
+                }
+                setDataSource(file.absolutePath)
+                prepare()
+                start()
             }
-            setOnErrorListener { mp, _, _ ->
-                mp.release()
-                if (player === mp) player = null
-                file.delete()
-                true
-            }
-            setDataSource(file.absolutePath)
-            prepare()
-            start()
+            player = mediaPlayer
+            emit("speaking", "")
+        } catch (e: Exception) {
+            file.delete()
+            emit("error", e.message ?: "Failed to play TTS audio")
         }
-        player = mediaPlayer
     }
-
-    private fun String.toByteBytes(): ByteArray = toByteArray(Charsets.UTF_8)
 }

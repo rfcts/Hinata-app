@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.role.RoleManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -15,21 +16,19 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.telecom.TelecomManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.app.role.RoleManager
-import android.util.DisplayMetrics
-import android.view.WindowManager
+import android.telecom.TelecomManager
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -41,12 +40,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import java.util.Locale
+import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : Activity() {
@@ -60,6 +61,7 @@ class MainActivity : Activity() {
         const val REQ_WAKE_MIC = 1003
         const val REQ_SCREEN_CAPTURE = 1004
         const val REQ_CALL_PERMISSIONS = 1005
+        const val REQ_ACTION_PERMISSIONS = 1006
     }
 
     private lateinit var web: WebView
@@ -74,36 +76,39 @@ class MainActivity : Activity() {
     private var projectionManager: MediaProjectionManager? = null
     private var screenPreview: ImageView? = null
     private var screenPreviewContainer: FrameLayout? = null
-    @Volatile private var latestScreenFrame: String? = null
+    @Volatile private var latestAccessibilityScreenshot: String = ""
     private var screenShareButton: Button? = null
     private var controlButton: Button? = null
     private var micButton: Button? = null
-    private var screenCaptureRequestPending = false
     private var callButton: Button? = null
+    private var screenCaptureRequestPending = false
     @Volatile private var loadedPageOrigin: String? = null
     private val bridgeSessionToken = UUID.randomUUID().toString()
 
     private val screenFrameReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ScreenCaptureService.ACTION_SCREEN_FRAME) {
-                val frame = intent.getStringExtra(ScreenCaptureService.EXTRA_FRAME) ?: return
-                latestScreenFrame = frame
-                val bytes = Base64.decode(frame, Base64.DEFAULT)
+                val frame = ScreenCaptureService.latestFrame ?: return
+                val bytes = try {
+                    Base64.decode(frame, Base64.DEFAULT)
+                } catch (_: Exception) {
+                    return
+                }
                 val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 if (bitmap != null) {
                     screenPreview?.setImageBitmap(bitmap)
                     updateLiveControlButtons()
-                    web.evaluateJavascript(
-                        "window.dispatchEvent(new CustomEvent('hinata-screen-frame')); window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:true}}));",
-                        null
+                    dispatchJsEvent(
+                        "hinata-screen-frame",
+                        JSONObject()
+                            .put("width", ScreenCaptureService.latestFrameWidth)
+                            .put("height", ScreenCaptureService.latestFrameHeight)
                     )
+                    dispatchJsEvent("hinata-screen-share-status", JSONObject().put("active", true))
                 }
             } else if (intent?.action == ScreenCaptureService.ACTION_SCREEN_STOPPED) {
                 hideScreenPreview()
-                web.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:false}}));",
-                    null
-                )
+                dispatchJsEvent("hinata-screen-share-status", JSONObject().put("active", false))
             }
         }
     }
@@ -137,14 +142,22 @@ class MainActivity : Activity() {
     private fun isAutomationReady(): Boolean =
         HinataAccessibilityService.isConnected() && HinataAccessibilityService.isArmed(this)
 
-    @Suppress("DEPRECATION")
     private fun isValidPoint(x: Int, y: Int): Boolean {
-        val metrics = DisplayMetrics()
-        windowManager.defaultDisplay.getRealMetrics(metrics)
-        return x in 0 until metrics.widthPixels && y in 0 until metrics.heightPixels
+        val m = HinataPhoneActions.getScreenMetrics(this)
+        return x in 0 until m[0] && y in 0 until m[1]
+    }
+
+    private fun dispatchJsEvent(name: String, detail: JSONObject = JSONObject()) {
+        val js = "window.dispatchEvent(new CustomEvent(${JSONObject.quote(name)},{detail:$detail}));"
+        mainHandler.post {
+            if (::web.isInitialized) {
+                web.evaluateJavascript(js, null)
+            }
+        }
     }
 
     inner class Bridge {
+        // ---- Navigation & URL ----
         @JavascriptInterface
         fun setUrl(u: String) {
             val url = u.trim()
@@ -158,11 +171,13 @@ class MainActivity : Activity() {
             runOnUiThread { web.loadUrl(homeUrl()) }
         }
 
+        // ---- Wake Word & Mic ----
         @JavascriptInterface
         fun setWakeWordEnabled(enabled: Boolean) {
             runOnUiThread {
                 wakeWordEnabled = enabled
                 if (enabled) startWakeWordListening() else stopWakeWordListening()
+                updateLiveControlButtons()
             }
         }
 
@@ -170,10 +185,14 @@ class MainActivity : Activity() {
         fun isWakeWordEnabled(): Boolean = wakeWordEnabled
 
         @JavascriptInterface
+        fun isWakeWordListening(): Boolean = isListeningForWakeWord
+
+        @JavascriptInterface
         fun startWakeWord() {
             runOnUiThread {
                 wakeWordEnabled = true
                 startWakeWordListening()
+                updateLiveControlButtons()
             }
         }
 
@@ -182,15 +201,21 @@ class MainActivity : Activity() {
             runOnUiThread {
                 wakeWordEnabled = false
                 stopWakeWordListening()
+                updateLiveControlButtons()
             }
         }
 
+        // ---- Fish TTS & Call AI ----
         @JavascriptInterface
         fun configureFishTts(token: String, apiKey: String, voiceId: String, endpoint: String, greeting: String) {
             if (!isControlBridgeAllowed(token)) return
             HinataFishTts.configure(this@MainActivity, apiKey, voiceId, endpoint)
             HinataFishTts.setGreeting(this@MainActivity, greeting)
         }
+
+        @JavascriptInterface
+        fun getFishTtsConfig(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataFishTts.getConfigJson(this@MainActivity) else "{}"
 
         @JavascriptInterface
         fun speakCallText(token: String, text: String) {
@@ -215,6 +240,26 @@ class MainActivity : Activity() {
             HinataInCallService.isEnabled(this@MainActivity)
 
         @JavascriptInterface
+        fun getCallState(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataInCallService.getCallStateJson() else "{\"state\":\"idle\",\"hasCall\":false}"
+
+        @JavascriptInterface
+        fun answerCurrentCall(token: String): Boolean =
+            isControlBridgeAllowed(token) && HinataInCallService.answerCurrentCall()
+
+        @JavascriptInterface
+        fun endCurrentCall(token: String): Boolean =
+            isControlBridgeAllowed(token) && HinataInCallService.endCurrentCall()
+
+        @JavascriptInterface
+        fun setCallMuted(token: String, muted: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataInCallService.setMuted(muted)
+
+        @JavascriptInterface
+        fun setCallSpeaker(token: String, enabled: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataInCallService.setSpeaker(enabled)
+
+        @JavascriptInterface
         fun requestDefaultDialer(token: String) {
             if (!isControlBridgeAllowed(token)) return
             runOnUiThread { openDefaultDialerSettings() }
@@ -223,9 +268,16 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun requestCallPermissions(token: String) {
             if (!isControlBridgeAllowed(token)) return
-            runOnUiThread { requestCallPermissions() }
+            runOnUiThread { this@MainActivity.requestCallPermissions() }
         }
 
+        @JavascriptInterface
+        fun requestActionPermissions(token: String) {
+            if (!isControlBridgeAllowed(token)) return
+            runOnUiThread { this@MainActivity.requestActionPermissions() }
+        }
+
+        // ---- Screen Share & Screenshot ----
         @JavascriptInterface
         fun startScreenShare(token: String) {
             if (!isControlBridgeAllowed(token)) return
@@ -240,17 +292,43 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun getLatestScreenFrame(token: String): String =
-            if (isControlBridgeAllowed(token)) latestScreenFrame ?: "" else ""
+            if (isControlBridgeAllowed(token)) ScreenCaptureService.latestFrame ?: "" else ""
 
         @JavascriptInterface
         fun isScreenShareActive(token: String): Boolean =
-            isControlBridgeAllowed(token) && latestScreenFrame != null
+            isControlBridgeAllowed(token) && ScreenCaptureService.isRunning
 
+        @JavascriptInterface
+        fun requestScreenshot(token: String): Boolean {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || Build.VERSION.SDK_INT < 30) return false
+            HinataAccessibilityService.captureScreenshotBase64 { base64 ->
+                latestAccessibilityScreenshot = base64
+                dispatchJsEvent(
+                    "hinata-screenshot",
+                    JSONObject().put("ready", base64.isNotEmpty())
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun getLatestScreenshot(token: String): String =
+            if (isControlBridgeAllowed(token)) latestAccessibilityScreenshot else ""
+
+        @JavascriptInterface
+        fun getScreenInfo(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataPhoneActions.getScreenInfoJson(this@MainActivity) else "{}"
+
+        // ---- Accessibility UI Control ----
         @JavascriptInterface
         fun getVisibleUi(token: String): String {
             if (!isControlBridgeAllowed(token) || !HinataAccessibilityService.isArmed(this@MainActivity)) return "[]"
             return HinataAccessibilityService.readVisibleUi()
         }
+
+        @JavascriptInterface
+        fun getForegroundApp(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataAccessibilityService.getForegroundPackage() else ""
 
         @JavascriptInterface
         fun movePointer(token: String, x: Int, y: Int): Boolean {
@@ -268,23 +346,83 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun requestLongPress(token: String, x: Int, y: Int, durationMs: Int): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || !isValidPoint(x, y)) return ""
+            val actionId = UUID.randomUUID().toString()
+            val duration = durationMs.coerceIn(400, 2000).toLong()
+            runOnUiThread { HinataAccessibilityService.requestLongPress(actionId, x, y, duration) }
+            return actionId
+        }
+
+        @JavascriptInterface
         fun requestSwipe(token: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): String {
             if (!isControlBridgeAllowed(token) || !isAutomationReady() ||
                 !isValidPoint(x1, y1) || !isValidPoint(x2, y2)
             ) return ""
             val actionId = UUID.randomUUID().toString()
-            val duration = durationMs.coerceIn(100, 2000).toLong()
+            val duration = durationMs.coerceIn(80, 2000).toLong()
             runOnUiThread { HinataAccessibilityService.requestSwipe(actionId, x1, y1, x2, y2, duration) }
             return actionId
         }
 
         @JavascriptInterface
+        fun requestPinch(token: String, cx: Int, cy: Int, startRadius: Int, endRadius: Int, durationMs: Int): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || !isValidPoint(cx, cy)) return ""
+            val actionId = UUID.randomUUID().toString()
+            val duration = durationMs.coerceIn(150, 1500).toLong()
+            runOnUiThread { HinataAccessibilityService.requestPinch(actionId, cx, cy, startRadius, endRadius, duration) }
+            return actionId
+        }
+
+        @JavascriptInterface
+        fun requestScroll(token: String, direction: String): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady()) return ""
+            val actionId = UUID.randomUUID().toString()
+            runOnUiThread { HinataAccessibilityService.requestScroll(actionId, direction) }
+            return actionId
+        }
+
+        @JavascriptInterface
+        fun requestClickByText(token: String, query: String, exact: Boolean): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || query.isBlank()) return ""
+            val actionId = UUID.randomUUID().toString()
+            runOnUiThread { HinataAccessibilityService.requestClickByText(actionId, query, exact) }
+            return actionId
+        }
+
+        @JavascriptInterface
         fun requestTypeText(token: String, text: String): String {
-            if (!isControlBridgeAllowed(token) || !isAutomationReady() || text.isBlank() || text.length > 500) return ""
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || text.isBlank() || text.length > 2000) return ""
             val actionId = UUID.randomUUID().toString()
             runOnUiThread { HinataAccessibilityService.requestTypeText(actionId, text) }
             return actionId
         }
+
+        @JavascriptInterface
+        fun requestTypeInto(
+            token: String,
+            text: String,
+            fieldHint: String,
+            clearFirst: Boolean,
+            submit: Boolean
+        ): String {
+            if (!isControlBridgeAllowed(token) || !isAutomationReady() || text.length > 2000) return ""
+            val actionId = UUID.randomUUID().toString()
+            runOnUiThread { HinataAccessibilityService.requestTypeText(actionId, text, fieldHint, clearFirst, submit) }
+            return actionId
+        }
+
+        @JavascriptInterface
+        fun pressEnter(token: String): Boolean =
+            isControlBridgeAllowed(token) && isAutomationReady() && HinataAccessibilityService.pressEnter()
+
+        @JavascriptInterface
+        fun clearFocusedText(token: String): Boolean =
+            isControlBridgeAllowed(token) && isAutomationReady() && HinataAccessibilityService.clearFocusedText()
+
+        @JavascriptInterface
+        fun performGlobalAction(token: String, action: String): Boolean =
+            isControlBridgeAllowed(token) && isAutomationReady() && HinataAccessibilityService.performGlobal(action)
 
         @JavascriptInterface
         fun getUiActionStatus(token: String, actionId: String): String {
@@ -305,6 +443,138 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun isUiAutomationArmed(token: String): Boolean =
             isControlBridgeAllowed(token) && HinataAccessibilityService.isArmed(this@MainActivity)
+
+        @JavascriptInterface
+        fun setUiAutomationArmed(token: String, armed: Boolean): Boolean {
+            if (!isControlBridgeAllowed(token) || !HinataAccessibilityService.isConnected()) return false
+            runOnUiThread {
+                HinataAccessibilityService.setArmed(this@MainActivity, armed)
+                updateLiveControlButtons()
+            }
+            return true
+        }
+
+        // ---- Apps, Intents, Phone Tasks ----
+        @JavascriptInterface
+        fun listInstalledApps(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataPhoneActions.listInstalledApps(this@MainActivity) else "[]"
+
+        @JavascriptInterface
+        fun openApp(token: String, nameOrPackage: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.openApp(this@MainActivity, nameOrPackage)
+
+        @JavascriptInterface
+        fun openUrl(token: String, url: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.openUrl(this@MainActivity, url)
+
+        @JavascriptInterface
+        fun openSettings(token: String, section: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.openSettings(this@MainActivity, section)
+
+        @JavascriptInterface
+        fun dialNumber(token: String, number: String): String =
+            if (isControlBridgeAllowed(token)) HinataPhoneActions.dialOrCall(this@MainActivity, number, false) else "denied"
+
+        @JavascriptInterface
+        fun makeCall(token: String, number: String): String =
+            if (isControlBridgeAllowed(token)) HinataPhoneActions.dialOrCall(this@MainActivity, number, true) else "denied"
+
+        @JavascriptInterface
+        fun sendSms(token: String, number: String, body: String, sendDirectly: Boolean): String =
+            if (isControlBridgeAllowed(token)) {
+                HinataPhoneActions.composeOrSendSms(this@MainActivity, number, body, sendDirectly)
+            } else {
+                "denied"
+            }
+
+        @JavascriptInterface
+        fun openWhatsAppChat(token: String, number: String, message: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.openWhatsAppChat(this@MainActivity, number, message)
+
+        @JavascriptInterface
+        fun shareText(token: String, text: String, title: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.shareText(this@MainActivity, text, title)
+
+        @JavascriptInterface
+        fun setAlarm(token: String, hour: Int, minute: Int, message: String, skipUi: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setAlarm(this@MainActivity, hour, minute, message, skipUi)
+
+        @JavascriptInterface
+        fun setTimer(token: String, seconds: Int, message: String, skipUi: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setTimer(this@MainActivity, seconds, message, skipUi)
+
+        @JavascriptInterface
+        fun showAlarms(token: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.showAlarms(this@MainActivity)
+
+        @JavascriptInterface
+        fun showTimers(token: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.showTimers(this@MainActivity)
+
+        @JavascriptInterface
+        fun setTorch(token: String, enabled: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setTorch(this@MainActivity, enabled)
+
+        @JavascriptInterface
+        fun setVolume(token: String, stream: String, percent: Int, showUi: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setVolume(this@MainActivity, stream, percent, showUi)
+
+        @JavascriptInterface
+        fun adjustVolume(token: String, stream: String, direction: String, showUi: Boolean): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.adjustVolume(this@MainActivity, stream, direction, showUi)
+
+        @JavascriptInterface
+        fun setRingerMode(token: String, mode: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setRingerMode(this@MainActivity, mode)
+
+        @JavascriptInterface
+        fun setBrightness(token: String, percent: Int): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setScreenBrightness(this@MainActivity, percent)
+
+        @JavascriptInterface
+        fun mediaControl(token: String, action: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.mediaControl(this@MainActivity, action)
+
+        @JavascriptInterface
+        fun setClipboard(token: String, text: String): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.setClipboard(this@MainActivity, text)
+
+        @JavascriptInterface
+        fun getClipboard(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataPhoneActions.getClipboard(this@MainActivity) else ""
+
+        @JavascriptInterface
+        fun vibrate(token: String, durationMs: Int): Boolean =
+            isControlBridgeAllowed(token) && HinataPhoneActions.vibrate(this@MainActivity, durationMs.toLong())
+
+        @JavascriptInterface
+        fun getDeviceStatus(token: String): String =
+            if (isControlBridgeAllowed(token)) HinataPhoneActions.getDeviceStatusJson(this@MainActivity) else "{}"
+
+        // ---- Notifications ----
+        @JavascriptInterface
+        fun isNotificationAccessEnabled(token: String): Boolean =
+            isControlBridgeAllowed(token) && HinataNotificationListenerService.isEnabled(this@MainActivity)
+
+        @JavascriptInterface
+        fun getNotifications(token: String): String =
+            if (isControlBridgeAllowed(token)) {
+                HinataNotificationListenerService.getActiveNotificationsJson(this@MainActivity)
+            } else {
+                "[]"
+            }
+
+        @JavascriptInterface
+        fun replyToNotification(token: String, key: String, replyText: String): Boolean =
+            isControlBridgeAllowed(token) && HinataNotificationListenerService.replyToNotification(key, replyText)
+
+        @JavascriptInterface
+        fun dismissNotification(token: String, key: String): Boolean =
+            isControlBridgeAllowed(token) && HinataNotificationListenerService.dismissNotification(key)
+
+        @JavascriptInterface
+        fun dismissAllNotifications(token: String): Boolean =
+            isControlBridgeAllowed(token) && HinataNotificationListenerService.dismissAllNotifications()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -315,11 +585,33 @@ class MainActivity : Activity() {
         WebView.setWebContentsDebuggingEnabled(true)
         projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 
+        HinataAccessibilityService.onArmedChanged = { armed ->
+            updateLiveControlButtons()
+            dispatchJsEvent(
+                "hinata-ai-control-status",
+                JSONObject()
+                    .put("connected", HinataAccessibilityService.isConnected())
+                    .put("armed", armed)
+            )
+        }
+        HinataNotificationListenerService.onNotificationPostedListener = { payload ->
+            dispatchJsEvent("hinata-notification", payload)
+        }
+        HinataInCallService.onCallStateChanged = { payload ->
+            dispatchJsEvent("hinata-call-state", payload)
+        }
+        HinataFishTts.onEvent = { status, detail ->
+            dispatchJsEvent(
+                "hinata-tts-status",
+                JSONObject().put("status", status).put("detail", detail)
+            )
+        }
+
         val filter = IntentFilter().apply {
             addAction(ScreenCaptureService.ACTION_SCREEN_FRAME)
             addAction(ScreenCaptureService.ACTION_SCREEN_STOPPED)
         }
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(screenFrameReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(screenFrameReceiver, filter)
@@ -355,7 +647,7 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView, url: String) {
                 if (originOf(url) == originOf(homeUrl())) {
                     view.evaluateJavascript(
-                        "window.HinataNativeSession='$bridgeSessionToken';",
+                        "window.HinataNativeSession=${JSONObject.quote(bridgeSessionToken)};",
                         null
                     )
                 }
@@ -408,7 +700,7 @@ class MainActivity : Activity() {
                 return try {
                     startActivityForResult(params.createIntent(), REQ_FILE)
                     true
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     fileCallback = null
                     false
                 }
@@ -449,8 +741,15 @@ class MainActivity : Activity() {
 
         web.loadUrl(homeUrl())
 
+        val initialPerms = ArrayList<String>()
         if (!has(Manifest.permission.RECORD_AUDIO)) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_WAKE_MIC)
+            initialPerms.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= 33 && !has(Manifest.permission.POST_NOTIFICATIONS)) {
+            initialPerms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (initialPerms.isNotEmpty()) {
+            requestPermissions(initialPerms.toTypedArray(), REQ_WAKE_MIC)
         } else {
             startWakeWordListening()
         }
@@ -460,10 +759,25 @@ class MainActivity : Activity() {
         val needed = arrayOf(
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_CALL_LOG,
-            Manifest.permission.ANSWER_PHONE_CALLS
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.CALL_PHONE
         ).filterNot(::has).toTypedArray()
         if (needed.isNotEmpty()) {
             requestPermissions(needed, REQ_CALL_PERMISSIONS)
+        }
+    }
+
+    private fun requestActionPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.SEND_SMS
+        )
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val needed = perms.filterNot(::has).toTypedArray()
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed, REQ_ACTION_PERMISSIONS)
         }
     }
 
@@ -497,7 +811,7 @@ class MainActivity : Activity() {
     }
 
     private fun openDefaultDialerSettings() {
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= 29) {
             val roleManager = getSystemService(RoleManager::class.java)
             if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_DIALER) &&
                 !roleManager.isRoleHeld(RoleManager.ROLE_DIALER)
@@ -510,15 +824,17 @@ class MainActivity : Activity() {
             }
         }
         try {
-            startActivity(Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
-                .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName))
+            startActivity(
+                Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+                    .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+            )
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
         }
     }
 
     private fun requestScreenCapture() {
-        if (latestScreenFrame != null || screenCaptureRequestPending) return
+        if (ScreenCaptureService.isRunning || screenCaptureRequestPending) return
         val intent = projectionManager?.createScreenCaptureIntent()
         if (intent != null) {
             screenCaptureRequestPending = true
@@ -558,7 +874,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.argb(255, 37, 99, 235))
             setOnClickListener {
-                if (latestScreenFrame == null) requestScreenCapture() else stopScreenCapture()
+                if (!ScreenCaptureService.isRunning) requestScreenCapture() else stopScreenCapture()
             }
         }
         controlButton = Button(this).apply {
@@ -568,8 +884,8 @@ class MainActivity : Activity() {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Enable Hinata AI control")
                         .setMessage(
-                            "Android Accessibility permission lets Hinata read visible screen labels " +
-                                "and control apps. Turn on “Hinata AI control” in Android settings."
+                            "Android Accessibility permission lets Hinata read visible screen elements, " +
+                                "take screenshots, and control apps. Turn on “Hinata AI control” in Android settings."
                         )
                         .setNegativeButton("Cancel", null)
                         .setPositiveButton("Open settings") { _, _ ->
@@ -632,7 +948,7 @@ class MainActivity : Activity() {
             )
         }
         screenShareButton?.let {
-            it.text = if (latestScreenFrame == null) "SCREEN" else "STOP SCREEN"
+            it.text = if (!ScreenCaptureService.isRunning) "SCREEN" else "STOP SCREEN"
         }
         controlButton?.let {
             it.text = when {
@@ -653,74 +969,6 @@ class MainActivity : Activity() {
                 else Color.argb(255, 82, 82, 91)
             )
         }
-    }
-
-    private fun showScreenShareButton(root: FrameLayout) {
-        val density = resources.displayMetrics.density
-        val button = Button(this)
-        button.text = "SHARE SCREEN"
-        button.textSize = 12f
-        button.setTextColor(Color.WHITE)
-        button.setBackgroundColor(Color.argb(230, 147, 51, 234))
-        button.setOnClickListener { requestScreenCapture() }
-        val params = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.START
-        )
-        params.setMargins((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
-        root.addView(button, params)
-        screenShareButton = button
-    }
-
-    private fun showControlButton(root: FrameLayout) {
-        val density = resources.displayMetrics.density
-        val button = Button(this)
-        button.textSize = 12f
-        button.setTextColor(Color.WHITE)
-        button.setBackgroundColor(Color.argb(230, 37, 99, 235))
-        button.setOnClickListener {
-            if (!HinataAccessibilityService.isConnected()) {
-                AlertDialog.Builder(this)
-                    .setTitle("Enable Hinata AI control")
-                    .setMessage(
-                        "Android Accessibility permission lets Hinata read visible screen labels " +
-                            "and control other apps. Turn on “Hinata AI control” in the settings that open. " +
-                            "You can stop control from the red H STOP badge."
-                    )
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Open settings") { _, _ ->
-                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    }
-                    .show()
-            } else {
-                val enable = !HinataAccessibilityService.isArmed(this)
-                HinataAccessibilityService.setArmed(this, enable)
-                updateControlButton()
-            }
-        }
-        val params = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.END
-        )
-        params.setMargins((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
-        root.addView(button, params)
-        controlButton = button
-        updateControlButton()
-    }
-
-    private fun updateControlButton() {
-        val button = controlButton ?: return
-        button.text = when {
-            !HinataAccessibilityService.isConnected() -> "ENABLE AI CONTROL"
-            HinataAccessibilityService.isArmed(this) -> "STOP AI CONTROL"
-            else -> "START AI CONTROL"
-        }
-        button.setBackgroundColor(
-            if (HinataAccessibilityService.isArmed(this)) Color.argb(230, 185, 28, 28)
-            else Color.argb(230, 37, 99, 235)
-        )
     }
 
     private fun showScreenPreview() {
@@ -750,7 +998,7 @@ class MainActivity : Activity() {
         val params = FrameLayout.LayoutParams((220 * density).toInt(), (124 * density).toInt())
         params.gravity = Gravity.TOP or Gravity.END
         params.setMargins((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
-        (findViewById<FrameLayout>(android.R.id.content)).addView(container, params)
+        findViewById<FrameLayout>(android.R.id.content).addView(container, params)
 
         screenPreview = preview
         screenPreviewContainer = container
@@ -762,7 +1010,6 @@ class MainActivity : Activity() {
         }
         screenPreviewContainer = null
         screenPreview = null
-        latestScreenFrame = null
         updateLiveControlButtons()
     }
 
@@ -775,6 +1022,7 @@ class MainActivity : Activity() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return
 
         mainHandler.post {
+            if (!wakeWordEnabled || isListeningForWakeWord) return@post
             if (speechRecognizer == null) {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                     setRecognitionListener(WakeWordListener())
@@ -816,7 +1064,10 @@ class MainActivity : Activity() {
         val runnable = Runnable {
             restartWakeWordRunnable = null
             if (wakeWordEnabled) {
-                speechRecognizer?.destroy()
+                try {
+                    speechRecognizer?.destroy()
+                } catch (_: Exception) {
+                }
                 speechRecognizer = null
                 isListeningForWakeWord = false
                 startWakeWordListening()
@@ -835,30 +1086,12 @@ class MainActivity : Activity() {
     }
 
     private fun dispatchWakeWord(phrase: String) {
-        val escaped = phrase.replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\n", " ")
-        mainHandler.post {
-            web.evaluateJavascript("""
-                window.dispatchEvent(new CustomEvent('hinata-wake-word', {
-                    detail: { phrase: '$escaped' }
-                }));
-            """.trimIndent(), null)
-        }
+        dispatchJsEvent("hinata-wake-word", JSONObject().put("phrase", phrase))
         scheduleWakeWordRestart(1200)
     }
 
     private fun dispatchCallUtterance(text: String) {
-        val escaped = text.replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\n", " ")
-        mainHandler.post {
-            web.evaluateJavascript("""
-                window.dispatchEvent(new CustomEvent('hinata-call-utterance', {
-                    detail: { text: '$escaped' }
-                }));
-            """.trimIndent(), null)
-        }
+        dispatchJsEvent("hinata-call-utterance", JSONObject().put("text", text))
     }
 
     private inner class WakeWordListener : RecognitionListener {
@@ -879,6 +1112,7 @@ class MainActivity : Activity() {
         }
 
         override fun onResults(results: Bundle) {
+            isListeningForWakeWord = false
             val phrases = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: emptyList()
             if (HinataInCallService.isEnabled(this@MainActivity)) {
                 phrases.firstOrNull()?.let(::dispatchCallUtterance)
@@ -925,10 +1159,9 @@ class MainActivity : Activity() {
             }
         }
         if (requestCode == REQ_WAKE_MIC) {
-            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            if (granted) startWakeWordListening()
+            if (has(Manifest.permission.RECORD_AUDIO)) startWakeWordListening()
         }
-        if (requestCode == REQ_CALL_PERMISSIONS) {
+        if (requestCode == REQ_CALL_PERMISSIONS || requestCode == REQ_ACTION_PERMISSIONS) {
             updateLiveControlButtons()
         }
     }
@@ -948,7 +1181,7 @@ class MainActivity : Activity() {
                     putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
                     putExtra(ScreenCaptureService.EXTRA_DATA, data)
                 }
-                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                if (Build.VERSION.SDK_INT >= 26) {
                     startForegroundService(serviceIntent)
                 } else {
                     startService(serviceIntent)
@@ -956,10 +1189,7 @@ class MainActivity : Activity() {
                 showScreenPreview()
                 updateLiveControlButtons()
             } else {
-                web.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('hinata-screen-share-status',{detail:{active:false}}));",
-                    null
-                )
+                dispatchJsEvent("hinata-screen-share-status", JSONObject().put("active", false))
             }
         }
     }
@@ -967,14 +1197,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (wakeWordEnabled) startWakeWordListening()
-        updateControlButton()
         updateLiveControlButtons()
-        mainHandler.postDelayed({ updateControlButton() }, 1000)
+        mainHandler.postDelayed({ updateLiveControlButtons() }, 800)
     }
 
     override fun onPause() {
         // Keep wake-word listening active while the activity is in the background.
-        // Closing/destroying the activity is handled by onDestroy().
         super.onPause()
     }
 
@@ -984,6 +1212,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        HinataAccessibilityService.onArmedChanged = null
+        HinataNotificationListenerService.onNotificationPostedListener = null
+        HinataInCallService.onCallStateChanged = null
+        HinataFishTts.onEvent = null
         stopWakeWordListening()
         HinataFishTts.stop()
         try {

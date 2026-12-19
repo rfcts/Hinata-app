@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -16,8 +17,8 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
-import android.os.Looper
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 
@@ -30,19 +31,33 @@ class ScreenCaptureService : Service() {
         const val ACTION_SCREEN_STOPPED = "com.hinata.companion.SCREEN_STOPPED"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
-        const val EXTRA_FRAME = "frame"
 
         private const val CHANNEL_ID = "hinata_screen_share"
         private const val NOTIFICATION_ID = 4040
-        private const val FRAME_INTERVAL_MS = 300L
+        private const val FRAME_INTERVAL_MS = 350L
+        private const val MAX_FRAME_DIM = 960
+        private const val JPEG_QUALITY = 60
+
+        @Volatile var isRunning: Boolean = false
+            private set
+
+        @Volatile var latestFrame: String? = null
+            private set
+
+        @Volatile var latestFrameWidth: Int = 0
+            private set
+
+        @Volatile var latestFrameHeight: Int = 0
+            private set
     }
 
     private var mediaProjection: MediaProjection? = null
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private val handler = Handler(Looper.getMainLooper())
-    private var lastFrameTime = 0L
-    private var stopping = false
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+    @Volatile private var lastFrameTime = 0L
+    @Volatile private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,9 +74,16 @@ class ScreenCaptureService : Service() {
 
         if (intent?.action == ACTION_START) {
             val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-            val data = intent.getParcelableExtra<Intent>(EXTRA_DATA)
+            val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(EXTRA_DATA)
+            }
             if (data != null) {
                 startCapture(resultCode, data)
+            } else {
+                stopSelf()
             }
         }
         return START_NOT_STICKY
@@ -75,7 +97,7 @@ class ScreenCaptureService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             )
             channel.description = "Shows while Hinata is sharing the screen"
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
@@ -83,7 +105,7 @@ class ScreenCaptureService : Service() {
         val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
             action = ACTION_STOP
         }
-        val stopFlags = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE else PendingIntent.FLAG_UPDATE_CURRENT
+        val stopFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val stopPendingIntent = PendingIntent.getService(this, 1, stopIntent, stopFlags)
 
         val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -105,74 +127,135 @@ class ScreenCaptureService : Service() {
     private fun startCapture(resultCode: Int, data: Intent) {
         if (mediaProjection != null) return
         stopping = false
-        startForeground(NOTIFICATION_ID, createNotification())
+
+        val notification = createNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: SecurityException) {
+            stopCapture()
+            return
+        }
 
         val metrics = resources.displayMetrics
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
+        val fullWidth = metrics.widthPixels.coerceAtLeast(1)
+        val fullHeight = metrics.heightPixels.coerceAtLeast(1)
+        val scale = (MAX_FRAME_DIM.toFloat() / maxOf(fullWidth, fullHeight)).coerceAtMost(1f)
+        val width = (fullWidth * scale).toInt().coerceAtLeast(1)
+        val height = (fullHeight * scale).toInt().coerceAtLeast(1)
         val density = metrics.densityDpi
 
-        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+        val thread = HandlerThread("HinataScreenCapture").apply { start() }
+        val handler = Handler(thread.looper)
+        captureThread = thread
+        captureHandler = handler
 
-        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = try {
+            projectionManager.getMediaProjection(resultCode, data)
+        } catch (_: SecurityException) {
+            null
+        }
+        if (projection == null) {
+            stopCapture()
+            return
+        }
+        mediaProjection = projection
+        isRunning = true
+
+        projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stopCapture()
             }
         }, handler)
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader?.setOnImageAvailableListener({ reader ->
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+        reader.setOnImageAvailableListener({ r ->
+            if (stopping) return@setOnImageAvailableListener
+            val image = try {
+                r.acquireLatestImage()
+            } catch (_: IllegalStateException) {
+                null
+            } ?: return@setOnImageAvailableListener
+
             val now = System.currentTimeMillis()
             if (now - lastFrameTime < FRAME_INTERVAL_MS) {
-                reader.acquireLatestImage()?.close()
+                image.close()
                 return@setOnImageAvailableListener
             }
             lastFrameTime = now
 
-            val image = reader.acquireLatestImage()
-            if (image != null) {
-                try {
-                    val bitmap = imageToBitmap(image)
+            try {
+                val bitmap = imageToBitmap(image)
+                if (bitmap != null) {
                     val output = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 55, output)
-                    val frame = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
-                    val broadcast = Intent(ACTION_SCREEN_FRAME).setPackage(packageName).apply {
-                        putExtra(EXTRA_FRAME, frame)
-                    }
-                    sendBroadcast(broadcast)
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
+                    latestFrameWidth = bitmap.width
+                    latestFrameHeight = bitmap.height
+                    latestFrame = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
                     bitmap.recycle()
-                } finally {
-                    image.close()
+                    // Signal only — avoid putting large base64 strings into Intent extras (Binder limit).
+                    sendBroadcast(Intent(ACTION_SCREEN_FRAME).setPackage(packageName))
                 }
+            } catch (_: Exception) {
+            } finally {
+                image.close()
             }
         }, handler)
 
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "HinataScreenShare",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
-            null,
-            handler
-        )
+        try {
+            virtualDisplay = projection.createVirtualDisplay(
+                "HinataScreenShare",
+                width,
+                height,
+                density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler
+            )
+        } catch (_: SecurityException) {
+            stopCapture()
+        }
     }
 
-    private fun imageToBitmap(image: android.media.Image): Bitmap {
+    private fun imageToBitmap(image: android.media.Image): Bitmap? {
         val width = image.width
         val height = image.height
         val plane = image.planes[0]
         val buffer = plane.buffer
+        buffer.rewind()
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
-        val pixels = IntArray(width * height)
+        val rowPadding = rowStride - pixelStride * width
+        if (pixelStride <= 0 || rowPadding < 0) return null
 
+        val paddedWidth = width + rowPadding / pixelStride
+        val neededBytes = paddedWidth * height * 4
+        if (buffer.remaining() >= neededBytes) {
+            val paddedBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            paddedBitmap.copyPixelsFromBuffer(buffer)
+            if (paddedWidth == width) return paddedBitmap
+            val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, width, height)
+            paddedBitmap.recycle()
+            return cropped
+        }
+
+        // Fallback when ImageReader omits trailing padding bytes on the last row.
+        val pixels = IntArray(width * height)
         for (y in 0 until height) {
             val rowOffset = y * rowStride
             for (x in 0 until width) {
                 val offset = rowOffset + x * pixelStride
+                if (offset + 3 >= buffer.limit()) break
                 val r = buffer.get(offset).toInt() and 0xff
                 val g = buffer.get(offset + 1).toInt() and 0xff
                 val b = buffer.get(offset + 2).toInt() and 0xff
@@ -180,22 +263,43 @@ class ScreenCaptureService : Service() {
                 pixels[y * width + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
-
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
     private fun stopCapture() {
         if (stopping) return
         stopping = true
-        virtualDisplay?.release()
+        isRunning = false
+        latestFrame = null
+        latestFrameWidth = 0
+        latestFrameHeight = 0
+
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
         virtualDisplay = null
-        imageReader?.close()
+
+        try {
+            imageReader?.setOnImageAvailableListener(null, null)
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
         imageReader = null
+
         val projection = mediaProjection
         mediaProjection = null
-        projection?.stop()
+        try {
+            projection?.stop()
+        } catch (_: Exception) {
+        }
+
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
+
         sendBroadcast(Intent(ACTION_SCREEN_STOPPED).setPackage(packageName))
-        stopForeground(true)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 

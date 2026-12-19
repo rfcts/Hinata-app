@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Hinata</string>
-    <string name="accessibility_service_description">Lets Hinata read visible screen labels and control apps while enabled. Text entry and risky or unlabeled actions require your approval. Turn it off in Android Accessibility settings or with the on-screen Hinata control.</string>
+    <string name="notification_listener_label">Hinata Notification Reader</string>
+    <string name="accessibility_service_description">Lets Hinata read visible screen elements, take screenshots, and control apps while armed. Payments, deletes, and uninstalls ask for your approval first. Turn it off anytime with the red H STOP badge or in Android Accessibility settings.</string>
 </resources>
